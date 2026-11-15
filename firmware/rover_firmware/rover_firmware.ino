@@ -28,7 +28,7 @@ const int ABS_DARK = 150;              // ...or below this raw reading (powered 
 const float DOOR_RATIO = 1.25;         // door open = 25% brighter than the lander reading
 const uint32_t DARK_CONFIRM_MS = 2000, DOOR_CONFIRM_MS = 500;
 const uint32_t GRACE_MS = 400;         // flickers shorter than this don't reset a "held for X s" timer
-const uint32_t DOOR_OPEN_WAIT_MS = 5000, DRIVE_OUT_MS = 3000;
+const uint32_t DOOR_OPEN_WAIT_MS = 5000, DRIVE_OUT_MS = 3600;   // +20% for traction loss
 // Tau (optical depth), Beer-Lambert: light = normal * e^-(tau - TAU_CLEAR) / K. The room storm only dims
 // the lights, so K scales it onto Mars' range: light at STORM_LIGHT of normal = tau TAU_SURVIVAL.
 const float TAU_CLEAR = 0.5;           // typical tau at Opportunity's site = light at deployment
@@ -39,7 +39,9 @@ const uint32_t TAU_CONFIRM_MS = 2000;  // tau must stay past the threshold this 
 
 const int SERVO_MIN_US = 500, SERVO_MAX_US = 2400;  // pulse for 0 and 180 deg
 const int ANGLE_CLOSED[2] = {0, 0}, ANGLE_PARTIAL[2] = {40, 40}, ANGLE_OPEN[2] = {170, 170};
-const uint32_t SERVO_STEP_MS = 15;     // 1 degree per step (teammate's sweep speed)
+const uint32_t SERVO_STEP_US = 15000;  // 1 degree per 15 ms: slow open/close, easy on the hinges
+const bool RELAX_SERVOS = true;        // survival: stop servo pulses once closed (no humming, saves power)
+const float SHAKE_SPEEDUP = 1.3;       // cleaning shakes move 30% faster (final full open stays slow)
 const uint8_t SHAKE_PASSES = 3;
 // ============================== END SETTINGS ==============================
 
@@ -57,7 +59,7 @@ int light[4], bootLight[4], landerLight[4], normalLight[4];
 float tau = TAU_CLEAR;
 bool irSawDoor = false;
 HardwareTimer *servoTimer;
-uint32_t servoCh[2], lastServoStep = 0;
+uint32_t servoCh[2], lastServoStep = 0;   // micros()
 int servoAngle[2], servoTarget[2];
 
 void enter(State s) { state = s; stateStart = millis(); step = 0; heldSince = 0; moving = false; }
@@ -120,9 +122,11 @@ void writeServo(uint8_t i, int angle) {
 void setPanels(const int t[2]) { servoTarget[0] = t[0]; servoTarget[1] = t[1]; }
 bool panelsDone() { return servoAngle[0] == servoTarget[0] && servoAngle[1] == servoTarget[1]; }
 
-void updateServos() {                      // 1 degree toward target every SERVO_STEP_MS
-  if (panelsDone() || millis() - lastServoStep < SERVO_STEP_MS) return;
-  lastServoStep = millis();
+void updateServos() {                      // 1 degree toward target per step
+  bool shaking = state == CLEAN && step < 2 * SHAKE_PASSES;
+  uint32_t interval = shaking ? (uint32_t)(SERVO_STEP_US / SHAKE_SPEEDUP) : SERVO_STEP_US;
+  if (panelsDone() || micros() - lastServoStep < interval) return;
+  lastServoStep = micros();
   for (uint8_t i = 0; i < 2; i++)
     if (servoAngle[i] != servoTarget[i]) writeServo(i, servoAngle[i] + (servoTarget[i] > servoAngle[i] ? 1 : -1));
 }
@@ -184,7 +188,12 @@ void runState() {
         step = (step + 1) % (2 * HB_STEPS);
       }
       break;
-    case SURVIVAL_CLOSE: if (panelsDone()) enter(SURVIVAL_WAIT); break;
+    case SURVIVAL_CLOSE:                   // once closed, servos go limp: low power, no humming
+      if (panelsDone() && micros() - lastServoStep > 300000) {   // 0.3 s to finish the last degree
+        if (RELAX_SERVOS) for (uint8_t i = 0; i < 2; i++) servoTimer->setCaptureCompare(servoCh[i], 0, MICROSEC_COMPARE_FORMAT);
+        enter(SURVIVAL_WAIT);
+      }
+      break;
     case SURVIVAL_WAIT:                    // only the sky clearing (tau dropping) ends survival
       if (held(tau < TAU_RECOVER, TAU_CONFIRM_MS)) {
         setPanels(ANGLE_PARTIAL);
